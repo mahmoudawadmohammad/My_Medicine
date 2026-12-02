@@ -2,16 +2,15 @@
 // ملف: medicine_controller.dart
 // المسار: lib/controllers/medicine_controller.dart
 // الوصف: متحكم الأدوية - يدعم عزل البيانات + تسجيل الأحداث + التزامن مع Firestore
-//         ✅ تم إصلاح مشكلة التكرار (حبتين بدل حبة)
-//         ✅ تم إصلاح مشكلة الإشعارين (حذف الإشعار الفوري المكرر)
-//         ✅ سحب البيانات من Firestore (Pull)
-//         ✅ إصلاح مشكلة تفويت الجرعة (Timer)
+//         ✅ إعادة جدولة الإشعارات بعد السحب من Firestore (لكل الأدوية)
+//         ✅ منع المعالجة المكررة عبر SharedPreferences
 // ============================================================
 
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:shared_preferences/shared_preferences.dart'; // 👈 ضفت هاد
 import '../models/medicine.dart';
 import '../models/medicine_log.dart';
 import '../core/database/database_helper.dart';
@@ -101,7 +100,7 @@ class MedicineController extends GetxController {
   }
 
   // ==========================================================
-  // ✅ سحب البيانات من Firestore (Pull)
+  // ✅ سحب البيانات من Firestore (Pull) + إعادة جدولة
   // ==========================================================
   Future<void> _pullMedicinesFromFirestore(String userId) async {
     if (_isSyncingFromFirestore) {
@@ -171,6 +170,13 @@ class MedicineController extends GetxController {
           );
 
           await _dbHelper.upsertMedicine(medicine, userId);
+
+          // ✅ إعادة جدولة الإشعارات لكل دواء (مع مسح القديم أولاً)
+          if (medicineId != null) {
+            debugPrint('🔄 إعادة جدولة إشعارات الدواء: ${medicine.name}');
+            await _notificationHelper.cancelAllScheduledForMedicine(medicineId);
+            await _scheduleNotifications(medicine);
+          }
         } catch (e) {
           debugPrint('⚠️ خطأ في معالجة دواء من Firestore: $e');
         }
@@ -297,9 +303,8 @@ class MedicineController extends GetxController {
         final int doseNumber = timeData['number'];
         final int medMinutes = medTime.hour * 60 + medTime.minute;
 
-        // 👇 التعديل: نقبل الوقت الحالي، أو اللي فات بدقيقة (يعني 0 أو 1)
         final int diff = nowMinutes - medMinutes;
-        if (diff == 0 || diff == 1) { // 👈 هون السر
+        if (diff == 0 || diff == 1) {
           if (med.wasTimeProcessedToday(doseNumber)) continue;
 
           final doseKey = '${med.id}_$doseNumber';
@@ -336,6 +341,16 @@ class MedicineController extends GetxController {
     try {
       if (!medicine.isScheduledForToday()) {
         debugPrint('⏭️ الدواء ${medicine.name} غير مجدول اليوم');
+        return;
+      }
+
+      // ✅ التحقق من SharedPreferences (هل تمت المعالجة اليوم؟)
+      final prefs = await SharedPreferences.getInstance();
+      final String today = DateTime.now().toIso8601String().split('T')[0];
+      final String processingKey = 'processed_${medicine.id}_${doseNumber}_$today';
+
+      if (prefs.getBool(processingKey) == true) {
+        debugPrint('⏭️ الجرعة $doseNumber معالجة بالفعل اليوم (من WorkManager) - تخطي');
         return;
       }
 
@@ -376,6 +391,9 @@ class MedicineController extends GetxController {
       updatedAfterTake.markTimeAsProcessed(doseNumber);
 
       await _dbHelper.updateMedicine(updatedAfterProcess, userId);
+
+      // ✅ حفظ علامة "تمت المعالجة" في SharedPreferences
+      await prefs.setBool(processingKey, true);
 
       final index = _medicines.indexWhere((m) => m.id == medicine.id);
       if (index != -1) {
